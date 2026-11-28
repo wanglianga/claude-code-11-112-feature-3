@@ -93,6 +93,7 @@ export function computeViews(doc: SceneDocument): Record<string, ObjectView> {
       worldScaleX: Math.hypot(world[0], world[3]),
       worldScaleY: signedScaleY(world),
       isBackground: obj.isBackground ?? false,
+      hidden: obj.hidden ?? false,
     };
 
     const children = Object.values(doc.objects)

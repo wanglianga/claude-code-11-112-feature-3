@@ -28,7 +28,7 @@ export function ObjectTree({ store }: Props) {
     return (
       <div key={obj.id}>
         <div
-          className={`tree-node${selected ? ' selected' : ''}${obj.isBackground ? ' bg-node' : ''}`}
+          className={`tree-node${selected ? ' selected' : ''}${obj.isBackground ? ' bg-node' : ''}${obj.hidden ? ' hidden-node' : ''}`}
           style={{ paddingLeft: 8 + depth * 16 }}
           data-testid={`tree-node-${obj.id}`}
           data-object-id={obj.id}
@@ -40,6 +40,13 @@ export function ObjectTree({ store }: Props) {
             <code className="tree-id">{obj.id}</code>
           </span>
           <span className="tree-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              title={obj.hidden ? '显示图层（不再参与参考）' : '隐藏图层（不参与绘制/命中/参考）'}
+              className={obj.hidden ? 'eye-off' : ''}
+              onClick={() => store.toggleHidden(obj.id)}
+            >
+              {obj.hidden ? '🚫' : '👁'}
+            </button>
             <button
               title="上移图层（同级绘制顺序）"
               onClick={() => store.reorder(obj.id, 'up')}

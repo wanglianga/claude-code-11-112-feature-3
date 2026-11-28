@@ -281,3 +281,54 @@ describe('IndexedDB 保存与恢复', () => {
     expect(store.getState().dirty).toBe(false);
   });
 });
+
+describe('隐藏图层与参考吸附', () => {
+  it('隐藏图层保留局部值，撤销后恢复可见', () => {
+    const store = new WorkbenchStore();
+    const before = store.getDoc().objects['torso'].hidden ?? false;
+    store.setHidden('torso', true);
+    expect(store.getDoc().objects['torso'].hidden).toBe(true);
+    // 文档结构不变，只多了 hidden 标记
+    expect(store.getDoc().objects['torso'].local).toEqual(
+      createInitialDocument().objects['torso'].local,
+    );
+    store.undo();
+    expect(store.getDoc().objects['torso'].hidden ?? false).toBe(before);
+  });
+
+  it('吸附把当前选中对象对齐到参考世界矩阵（分层换父也能正确求局部）', () => {
+    const store = new WorkbenchStore();
+    store.select('hand-l');
+    // 构造一个「参考里手掌在别处」的世界矩阵
+    const refWorld = [1, 0, 500, 0, 1, 300, 0, 0, 1] as [
+      number, number, number, number, number, number, number, number, number,
+    ];
+    const res = store.snapSelectedToOnion(refWorld, 1.2);
+    expect(res.ok).toBe(true);
+    const view = store.getViews()['hand-l'];
+    expect(view.worldPosition.x).toBeCloseTo(500, 6);
+    expect(view.worldPosition.y).toBeCloseTo(300, 6);
+    // 一次吸附只产生一条历史
+    store.undo();
+    expect(store.getViews()['hand-l'].worldPosition.x).not.toBeCloseTo(500, 6);
+  });
+
+  it('没有选中对象时吸附被拒绝且不改文档', () => {
+    const store = new WorkbenchStore();
+    store.select(null);
+    const snapshot = JSON.stringify(store.getDoc().objects);
+    const res = store.snapSelectedToOnion([1, 0, 1, 0, 1, 1, 0, 0, 1], 0.5);
+    expect(res.ok).toBe(false);
+    expect(JSON.stringify(store.getDoc().objects)).toBe(snapshot);
+  });
+
+  it('挥手示例写入手臂关键帧并可整体撤销', () => {
+    const store = new WorkbenchStore();
+    store.applyWaveDemo();
+    expect(store.getDoc().objects['hand-l'].keyframes.length).toBe(5);
+    expect(store.getDoc().objects['upper-arm-l'].keyframes.length).toBe(5);
+    expect(store.getDoc().duration).toBeGreaterThanOrEqual(2.4);
+    store.undo();
+    expect(store.getDoc().objects['hand-l'].keyframes.length).toBe(0);
+  });
+});

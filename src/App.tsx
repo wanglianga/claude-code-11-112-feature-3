@@ -6,11 +6,14 @@ import { CanvasStage } from './components/CanvasStage';
 import { ObjectTree } from './components/ObjectTree';
 import { DetailsPanel } from './components/DetailsPanel';
 import { Timeline } from './components/Timeline';
+import { OnionPanel } from './components/OnionPanel';
 import { useWorkbenchStore } from './hooks/useStore';
+import { useOnionSkin } from './hooks/useOnionSkin';
 
 export default function App() {
   const store = useMemo(() => new WorkbenchStore(), []);
   const state = useWorkbenchStore(store);
+  const onion = useOnionSkin(store);
   const storeRef = useRef(store);
   storeRef.current = store;
 
@@ -85,10 +88,11 @@ export default function App() {
       <main className="workspace">
         <div className="left-col">
           <ObjectTree store={store} />
+          <OnionPanel store={store} onion={onion} />
         </div>
         <div className="center-col">
-          <CanvasStage store={store} />
-          <Timeline store={store} />
+          <CanvasStage store={store} onion={onion} />
+          <Timeline store={store} onion={onion} />
         </div>
         <div className="right-col">
           <DetailsPanel store={store} />

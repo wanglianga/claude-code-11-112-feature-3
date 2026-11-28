@@ -1,16 +1,38 @@
 import { invert, transformPoint, type Mat3, type Vec2 } from './math2d';
 import type { HitResult, ObjectView, SceneDocument, ShapeDef } from './types';
+import type { OnionRef } from './onion';
 
 /**
  * Canvas 渲染器：所有图形均为内置矢量定义，按对象世界矩阵绘制，
  * 绘制顺序遵循 order（先画的在下层）。
+ *
+ * 洋葱皮参考的绘制顺序：
+ *   当前帧背景 → 参考幽灵（着色、低透明度） → 当前帧角色 → 选中框/手柄 → 时刻标签。
+ * 背景永远来自当前帧自己的数据；参考只画角色图层，且只在绘制阶段着色，
+ * 不会修改源文档或素材。
  */
+
+export interface OnionRenderData {
+  /** 已渲染完成的参考（state === 'ready'） */
+  refs: OnionRef[];
+  beforeTint: string;
+  afterTint: string;
+  opacity: number;
+  /** 当前锚点时刻（与参考时刻一起标注） */
+  currentTime: number;
+  /** 当前尚未绘制的参考张数（如实标注"待绘"，不画假图） */
+  pendingCount?: number;
+  /** 是否标注「正式输出无参考」 */
+  playbackWithoutReference?: boolean;
+}
 
 interface RenderOptions {
   selectedId: string | null;
   hoverId: string | null;
   /** 时间轴播放态下弱化选中框 */
   playing?: boolean;
+  /** 洋葱皮参考；不传则完全不绘制参考 */
+  onion?: OnionRenderData | null;
 }
 
 export function renderScene(
@@ -25,18 +47,45 @@ export function renderScene(
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, height);
 
-  // 按全局 order 排序，保证父子与同级对象的遮挡关系一致
   const ordered = Object.values(views).sort((a, b) => a.order - b.order);
+
+  // 1) 背景：始终来自当前帧数据（参考不携带背景）
   for (const view of ordered) {
     const obj = doc.objects[view.id];
-    if (!obj) continue;
+    if (!obj || !obj.isBackground || obj.hidden) continue;
     ctx.save();
     applyMatrix(ctx, view.world);
     drawShape(ctx, obj.shape);
     ctx.restore();
   }
 
-  // 选中高亮与变换手柄
+  // 2) 参考幽灵：只画角色图层，绘制期着色 + 透明度
+  const onion = options.onion ?? null;
+  const refsToDraw = onion ? onion.refs : [];
+  for (const ref of refsToDraw) {
+    const tint = ref.side === 'before' ? onion!.beforeTint : onion!.afterTint;
+    for (const layer of ref.layers) {
+      const obj = doc.objects[layer.id];
+      if (!obj || obj.isBackground || obj.hidden) continue;
+      ctx.save();
+      ctx.globalAlpha = onion!.opacity;
+      applyMatrix(ctx, layer.world);
+      drawTintedShape(ctx, obj.shape, tint, onion!.opacity);
+      ctx.restore();
+    }
+  }
+
+  // 3) 当前帧角色（与背景已在上面单独绘制，这里跳过背景）
+  for (const view of ordered) {
+    const obj = doc.objects[view.id];
+    if (!obj || obj.isBackground || obj.hidden) continue;
+    ctx.save();
+    applyMatrix(ctx, view.world);
+    drawShape(ctx, obj.shape);
+    ctx.restore();
+  }
+
+  // 4) 选中高亮与变换手柄（只针对当前角色，参考没有可拖实体）
   if (options.selectedId && views[options.selectedId] && !options.playing) {
     drawSelection(ctx, doc, views[options.selectedId]);
   }
@@ -48,7 +97,7 @@ export function renderScene(
   ) {
     const v = views[options.hoverId];
     const obj = doc.objects[v.id];
-    if (obj) {
+    if (obj && !obj.hidden) {
       ctx.save();
       applyMatrix(ctx, v.world);
       ctx.strokeStyle = 'rgba(255, 138, 42, 0.9)';
@@ -59,6 +108,170 @@ export function renderScene(
       ctx.restore();
     }
   }
+
+  // 5) 时刻标注：当前帧可拖动 / 参考保是参考
+  if (options.selectedId && views[options.selectedId]) {
+    const view = views[options.selectedId];
+    if (onion) {
+      drawOnionLabels(ctx, onion, view);
+    } else if (options.playing) {
+      drawChip(ctx, width - 14, 14, '正式播放输出：无洋葱皮参考', '#2f7cf6', 'right');
+    }
+  }
+}
+
+/** 参考幽灵的着色绘制：填充/描边都用 tint，源形状定义保持不变 */
+function drawTintedShape(
+  ctx: CanvasRenderingContext2D,
+  shape: ShapeDef,
+  tint: string,
+  opacity: number,
+): void {
+  ctx.save();
+  ctx.globalAlpha = Math.max(0.05, Math.min(1, opacity));
+  ctx.fillStyle = tint;
+  ctx.strokeStyle = tint;
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4, 3]);
+  shapePath(ctx, shape);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function measureChipWidth(ctx: CanvasRenderingContext2D, text: string, padX: number): number {
+  // 某些测试/离屏环境的 measureText 可能不返回 TextMetrics，退回按字符估宽
+  const metrics = typeof ctx.measureText === 'function' ? ctx.measureText(text) : undefined;
+  const textWidth = metrics && Number.isFinite(metrics.width) ? metrics.width : text.length * 7;
+  return Math.ceil(textWidth) + padX * 2;
+}
+
+const CHIP_H = 22;
+
+function drawChip(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  text: string,
+  color: string,
+  align: 'left' | 'right' = 'left',
+): { x: number; y: number; w: number; h: number } {
+  ctx.save();
+  ctx.font = '12px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+  const padX = 8;
+  const w = measureChipWidth(ctx, text, padX);
+  const left = align === 'right' ? x - w : x;
+  ctx.fillStyle = 'rgba(16, 20, 28, 0.82)';
+  roundRectCtx(ctx, left, y, w, CHIP_H, 6);
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1;
+  roundRectCtx(ctx, left, y, w, CHIP_H, 6);
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(text, left + padX, y + 15);
+  ctx.restore();
+  return { x: left, y, w, h: CHIP_H };
+}
+
+function roundRectCtx(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  ctx.beginPath();
+  roundedRectPath(ctx, x, y, w, h, r);
+}
+
+/**
+ * 画布内时刻标注：
+ * - 右上角标明「当前帧 t=… · 可拖动」；
+ * - 每个参考在其角色原点附近标「前/后 N 帧 · t=…」，颜色与着色一致。
+ */
+function drawOnionLabels(
+  ctx: CanvasRenderingContext2D,
+  onion: OnionRenderData,
+  selectedView: ObjectView,
+): void {
+  if (onion.playbackWithoutReference) {
+    drawChip(ctx, 14, 14, `正式播放输出：无参考（t=${onion.currentTime.toFixed(2)}s）`, '#2f7cf6');
+  } else {
+    drawChip(
+      ctx,
+      14,
+      14,
+      `当前帧 t=${onion.currentTime.toFixed(2)}s · 可拖动`,
+      '#2f7cf6',
+    );
+  }
+
+  if (onion.pendingCount && onion.pendingCount > 0) {
+    drawChip(
+      ctx,
+      14,
+      42,
+      `还有 ${onion.pendingCount} 张参考待绘（未生成不显示，不用默认值凑图）`,
+      '#f0b35e',
+    );
+  }
+
+  // 参考标签：从选中对象的原点稍微错开，避免互相压住
+  const sorted = [...onion.refs].sort((a, b) => a.time - b.time);
+  sorted.forEach((ref, i) => {
+    const tint = ref.side === 'before' ? onion.beforeTint : onion.afterTint;
+    const origin = selectedView.worldPosition;
+    const offsetX = ref.side === 'before' ? -14 : 14;
+    const offsetY = -28 - (i % 4) * 18;
+    const text = `${ref.side === 'before' ? '前' : '后'} ${ref.frameDistance} 帧 · t=${ref.time.toFixed(2)}s`;
+    ctx.save();
+    ctx.globalAlpha = 0.95;
+    ctx.font = '11px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+    const w = measureChipWidth(ctx, text, 7);
+    const x = Math.max(4, Math.min(956 - w, origin.x + offsetX - (ref.side === 'before' ? w : 0)));
+    const y = Math.max(4, origin.y + offsetY);
+    ctx.fillStyle = 'rgba(16, 20, 28, 0.72)';
+    roundRectCtx(ctx, x, y, w, 18, 5);
+    ctx.fill();
+    ctx.strokeStyle = tint;
+    ctx.lineWidth = 1;
+    roundRectCtx(ctx, x, y, w, 18, 5);
+    ctx.stroke();
+    ctx.fillStyle = '#f2f4f8';
+    ctx.fillText(text, x + 7, y + 13);
+    ctx.restore();
+  });
+}
+
+/**
+ * 生成带标注的截图（data URL）。
+ * 含参考时横幅必须写明「工作截图：含洋葱皮参考」；正式输出则写明「无参考」。
+ */
+export function captureStageWithBanner(
+  doc: SceneDocument,
+  views: Record<string, ObjectView>,
+  width: number,
+  height: number,
+  options: RenderOptions,
+  banner: string,
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+  renderScene(ctx, doc, views, width, height, options);
+  const h = 34;
+  ctx.save();
+  ctx.fillStyle = 'rgba(16, 20, 28, 0.85)';
+  ctx.fillRect(0, height - h, width, h);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '14px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+  ctx.fillText(banner, 14, height - h + 22);
+  ctx.restore();
+  return canvas.toDataURL('image/png');
 }
 
 function applyMatrix(ctx: CanvasRenderingContext2D, M: Mat3): void {
@@ -253,7 +466,9 @@ function drawSelection(
 
 /**
  * 命中测试：从最上层（order 最大）向最下层找第一个包含该点的对象。
- * 背景默认不参与拖拽命中（可用图层树显式选中），避免“拖手掌把背景拖走”。
+ * 背景默认不参与拖拽命中（可用图层树显式选中），避免“拖手掌把背景拖走”；
+ * 隐藏层既不绘制也不可命中（透明部件交叠时同样只按可视图层判定）。
+ * 洋葱皮参考没有实体，不会出现在本函数的输入里。
  */
 export function hitTest(
   doc: SceneDocument,
@@ -262,12 +477,12 @@ export function hitTest(
   includeBackground = false,
 ): HitResult | null {
   const ordered = Object.values(views)
-    .filter((v) => includeBackground || !v.isBackground)
+    .filter((v) => (includeBackground || !v.isBackground) && !v.hidden)
     .sort((a, b) => b.order - a.order);
 
   for (const view of ordered) {
     const obj = doc.objects[view.id];
-    if (!obj) continue;
+    if (!obj || obj.hidden) continue;
     let localPoint: Vec2;
     try {
       localPoint = transformPoint(invert(view.world), point);

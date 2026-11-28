@@ -2,16 +2,26 @@ import { sampleDocument, upsertKeyframe, removeKeyframe } from './animation';
 import {
   computeViews,
   reparentPreserveWorld,
+  trsToValues,
   CycleError,
   defaultLocal,
 } from './scene';
-import { SingularMatrixError, ShearUnsupportedError } from './math2d';
+import {
+  decomposeTRS,
+  identity as identityMat,
+  invert,
+  multiply,
+  SingularMatrixError,
+  ShearUnsupportedError,
+  type Mat3,
+} from './math2d';
 import {
   createInitialDocument,
 } from './character';
 import type {
   AnimatableProp,
   ObjectView,
+  PropValues,
   SceneDocument,
   SceneObject,
   ShapeDef,
@@ -42,6 +52,10 @@ export interface StoreState {
   lastSavedAt: number | null;
   dirty: boolean;
   revision: number;
+  /** 手势（拖拽/旋转/连续输入）进行中：参考暂用旧版本，松手后重建 */
+  gesturing: boolean;
+  /** 最近一次画布手势结束的时刻（用于「静止隐藏」参考） */
+  lastGestureAt: number;
 }
 
 const HISTORY_LIMIT = 120;
@@ -73,6 +87,7 @@ export class WorkbenchStore {
   private lastSavedAt: number | null = null;
   private dirty = false;
   private revision = 0;
+  private lastGestureAt = 0;
   private listeners = new Set<Listener>();
   /** useSyncExternalStore 要求 getSnapshot 引用稳定，状态对象缓存到下次 emit */
   private cachedState: StoreState | null = null;
@@ -139,6 +154,8 @@ export class WorkbenchStore {
       lastSavedAt: this.lastSavedAt,
       dirty: this.dirty,
       revision: this.revision,
+      gesturing: this.transient !== null,
+      lastGestureAt: this.lastGestureAt,
     };
   }
 
@@ -260,12 +277,16 @@ export class WorkbenchStore {
 
   endDrag(): void {
     this.transient = null;
+    this.lastGestureAt = Date.now();
+    // 手势结束是一次真实状态切换：让 UI 立即按最新版本重建参考
+    this.emit();
   }
 
   cancelDrag(): void {
     if (!this.transient) return;
     const base = this.transient.base;
     this.transient = null;
+    this.lastGestureAt = Date.now();
     // 撤销掉拖拽开始时压入的那条历史并恢复文档
     this.past.pop();
     this.doc = base;
@@ -493,6 +514,96 @@ export class WorkbenchStore {
     this.mutate('重命名', (draft) => {
       const o = draft.objects[id];
       if (o) o.name = name;
+    });
+  }
+
+  /**
+   * 切换图层隐藏：隐藏层不绘制、不参与命中，也不进入洋葱皮参考。
+   * 层级签名随之变化，参考会在下一次规划时按新签名核对。
+   */
+  setHidden(id: string, hidden: boolean): void {
+    const obj = this.doc.objects[id];
+    if (!obj) return;
+    this.mutate(hidden ? `隐藏 ${obj.name}` : `显示 ${obj.name}`, (draft) => {
+      const o = draft.objects[id];
+      if (o) o.hidden = hidden;
+    });
+  }
+
+  toggleHidden(id: string): void {
+    const obj = this.doc.objects[id];
+    if (!obj) return;
+    this.setHidden(id, !obj.hidden);
+  }
+
+  /**
+   * 吸附到参考姿态：把选中对象的局部 TRS 改为「新父世界矩阵的逆 × 参考世界矩阵」，
+   * 只命中当前选中角色对象（参考本身没有可拖动实体，不参与命中）。
+   * 参考时刻的层序可能与当前不同：若该对象在参考层里不存在则返回 false。
+   */
+  snapSelectedToOnion(refWorld: Mat3, refTime: number): { ok: boolean; reason?: string } {
+    const id = this.selectedId;
+    const obj = id ? this.doc.objects[id] : null;
+    if (!id || !obj) return { ok: false, reason: '没有选中的角色对象' };
+    // 用编辑源文档自身的世界矩阵求父级逆矩阵（时间轴采样视图可能来自别时刻）
+    const docViews = computeViews(this.doc);
+    const parentView = obj.parentId ? docViews[obj.parentId] : null;
+    let local: PropValues;
+    try {
+      const parentWorld = parentView ? parentView.world : identityMat();
+      const localMat = multiply(invert(parentWorld), refWorld);
+      local = trsToValues(decomposeTRS(localMat));
+    } catch (err) {
+      const reason =
+        err instanceof SingularMatrixError
+          ? `参考 t=${refTime.toFixed(2)}s 处父级零缩放不可逆，无法吸附`
+          : `参考 t=${refTime.toFixed(2)}s 姿态无法分解为 TRS（含剪切）`;
+      this.lastError = reason;
+      this.emit();
+      return { ok: false, reason };
+    }
+    this.mutate(`吸附到参考 t=${refTime.toFixed(2)}s`, (draft) => {
+      const o = draft.objects[id];
+      if (o) o.local = local;
+    });
+    return { ok: true };
+  }
+
+  /** 用当前选中对象的姿态写入一段「挥手」示例动画（便于体验洋葱皮） */
+  applyWaveDemo(): void {
+    const hasHands = this.doc.objects['hand-l'] && this.doc.objects['upper-arm-l'] && this.doc.objects['torso'];
+    if (!hasHands) {
+      this.lastError = '当前工程缺少内置角色的手臂，无法写入挥手示例。';
+      this.emit();
+      return;
+    }
+    this.mutate('写入挥手示例动画', (draft) => {
+      draft.duration = Math.max(draft.duration, 2.4);
+      const frames: Array<{ t: number; upper: number; fore: number; hand: number; tx: number }> = [
+        { t: 0.0, upper: -0.15, fore: -0.2, hand: 0.0, tx: 0 },
+        { t: 0.6, upper: -1.05, fore: -0.55, hand: 0.9, tx: 6 },
+        { t: 1.2, upper: -1.35, fore: -0.35, hand: -0.9, tx: -4 },
+        { t: 1.8, upper: -1.05, fore: -0.55, hand: 0.9, tx: 6 },
+        { t: 2.4, upper: -0.15, fore: -0.2, hand: 0.0, tx: 0 },
+      ];
+      for (const f of frames) {
+        draft.objects['upper-arm-l'] = upsertKeyframe(draft.objects['upper-arm-l'], f.t, {
+          rotation: f.upper,
+        });
+        draft.objects['forearm-l'] = upsertKeyframe(draft.objects['forearm-l'], f.t, {
+          rotation: f.fore,
+        });
+        draft.objects['hand-l'] = upsertKeyframe(draft.objects['hand-l'], f.t, {
+          rotation: f.hand,
+          tx: f.tx,
+        });
+      }
+      // 让编辑态局部值与 0s 关键帧一致，避免切到播放态时角色跳变
+      draft.objects['upper-arm-l'].local.rotation = frames[0].upper;
+      draft.objects['forearm-l'].local.rotation = frames[0].fore;
+      draft.objects['hand-l'].local.rotation = frames[0].hand;
+      draft.objects['hand-l'].local.tx = frames[0].tx;
+      this.selectedId = 'hand-l';
     });
   }
 

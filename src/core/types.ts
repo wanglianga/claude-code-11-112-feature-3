@@ -35,6 +35,8 @@ export interface SceneObject {
   shape: ShapeDef;
   /** 背景标记：背景独立成根，不受角色躯干移动影响 */
   isBackground?: boolean;
+  /** 图层隐藏：隐藏层不绘制、不参与命中，也不出现在洋葱皮参考里 */
+  hidden?: boolean;
 }
 
 export interface SceneDocument {
@@ -88,6 +90,8 @@ export interface ObjectView {
   worldScaleX: number;
   worldScaleY: number;
   isBackground: boolean;
+  /** 与 SceneObject.hidden 同步；隐藏层不绘制、不参与命中 */
+  hidden: boolean;
 }
 
 export interface HitResult {
